@@ -16,6 +16,7 @@ from metafield_tests import run_metafield_tests
 from cross_store_tests import run_cross_store_tests
 from old_version_tests import run_old_version_tests
 from scope_escalation_tests import run_scope_escalation_tests
+from reporting import print_summary, reconcile_verdicts, save_report
 
 API_DELAY_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 15
@@ -376,8 +377,12 @@ _DENIAL_USER_ERROR_TERMS = (
     "forbidden",
     "not approved",
     "does not have",
-    "cannot modify",
-    "cannot write",
+    "cannot",
+    "can't",
+    "only the app",
+    "owner",
+    "owns",
+    "invalid namespace",
 )
 
 
@@ -418,10 +423,13 @@ def _get_graphql_user_error_denial(parsed):
     for err in user_errors:
         if not isinstance(err, dict):
             continue
+        code = str(err.get("code", "")).upper()
         msg = str(err.get("message", "")).strip()
         lower = msg.lower()
-        if any(term in lower for term in _DENIAL_USER_ERROR_TERMS):
-            return msg[:120]
+        if code in ("ACCESS_DENIED", "FORBIDDEN", "UNAUTHORIZED") or any(
+            term in lower for term in _DENIAL_USER_ERROR_TERMS
+        ):
+            return msg[:120] or code
     return None
 
 
@@ -753,7 +761,12 @@ def main():
     results.extend(run_cross_store_tests(config, token, normalize_store, STORE_DOMAIN_RE, run_test_call, print_result, make_result))
     results.extend(run_old_version_tests(config, token, run_test_call, print_result, make_result))
     results.extend(run_scope_escalation_tests(config, token, api_request, print_result, make_result))
-    print(f"\n[INFO] Completed {len(results)} test(s) so far.")
+    results = reconcile_verdicts(results, config)
+    try:
+        report_path, summary = save_report(results, config, token, redact_text)
+        print_summary(results, summary, report_path)
+    except OSError as exc:
+        print(f"[ERROR] Failed to write report file: {redact_text(exc, config, token)}")
 
 
 if __name__ == "__main__":
