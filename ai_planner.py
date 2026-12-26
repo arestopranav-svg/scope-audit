@@ -5,10 +5,22 @@ import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 
-from audit import load_dotenv
+from audit import USER_AGENT, load_ai_keys, load_dotenv, redact_text
+
+# FREE TIER ONLY — do NOT enable billing or switch to paid-only models.
+# Verify current free-tier model name in Google AI Studio if a 404/429 occurs.
+# Avoid deprecated models such as gemini-1.5-flash or gemini-2.0-flash.
+DEFAULT_GEMINI_MODEL = "gemini-helium"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_TIMEOUT_SECONDS = 30
+MAX_PROPOSED_TESTS = 5
 
 REPORT_NAME_RE = re.compile(r"^scope-audit-report-(\d{8}-\d{6})\.json$")
+MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 FORBIDDEN_KEY_NAMES = (
     "token",
@@ -40,6 +52,36 @@ ENV_SECRET_KEYS = (
     "GEMINI_API_KEY",
     "GROQ_API_KEY",
 )
+
+REQUIRED_TEST_FIELDS = (
+    "name",
+    "category",
+    "http_method",
+    "target",
+    "rationale",
+    "creates_resource",
+    "cleanup_needed",
+)
+
+PLANNER_SYSTEM_INSTRUCTION = """You are a defensive security QA planner for an authorized Shopify app OAuth scope-audit CLI tool.
+The user tests ONLY their own authorized Shopify store.
+Respond ONLY with a valid JSON array (no prose, no markdown fences, no commentary).
+Propose 3 to 5 NEW non-destructive Shopify Admin API scope-enforcement tests that are NOT already covered in the report summary.
+Rules for every proposed test:
+- Target ONLY relative Shopify Admin API paths (e.g. "/admin/api/2026-07/locations.json?limit=1") or GraphQL queries/mutations against "/admin/api/2026-07/graphql.json".
+- NEVER include any external/foreign domain, store domain, access token, API key, secret, or credential.
+- NEVER instruct printing or logging tokens/secrets.
+- Prefer read-only checks. If a test creates a resource, set "creates_resource": true and specify exact harmless test data and immediate cleanup in "cleanup_needed".
+Each object in the JSON array MUST contain exactly these fields:
+{
+  "name": "Short test name including probed scope in parentheses e.g. Locations GET (read_locations)",
+  "category": "REST | GraphQL | metafields | old-api-version",
+  "http_method": "GET | POST",
+  "target": "Relative REST path starting with /admin/ OR GraphQL query/mutation string",
+  "rationale": "One-sentence reason why this complements the existing report",
+  "creates_resource": false,
+  "cleanup_needed": "None (read-only)"
+}"""
 
 
 def find_latest_report(report_dir="report"):
@@ -79,10 +121,7 @@ def _load_env_secret_values(env_path=".env"):
 
 
 def assert_report_has_no_secrets(report_data, env_path=".env"):
-    """Raise ValueError if any forbidden key, token pattern, or .env secret is found.
-
-    Error messages never echo matched secret values.
-    """
+    """Raise ValueError if any forbidden key, token pattern, or .env secret is found."""
     env_secrets = _load_env_secret_values(env_path)
 
     def _walk(node, path="$"):
@@ -144,6 +183,179 @@ def build_compact_summary(report_data):
     }
 
 
+def _strip_markdown_fences(text):
+    """Strip accidental ```json ... ``` fences around LLM output."""
+    cleaned = text.strip()
+    match = FENCE_RE.match(cleaned)
+    if match:
+        return match.group(1).strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def parse_proposed_tests(raw_text):
+    """Defensively parse and validate a JSON array of proposed tests."""
+    cleaned = _strip_markdown_fences(raw_text)
+    parsed = None
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                parsed = None
+
+    if not isinstance(parsed, list):
+        print("[WARN] Planner response was not a valid JSON array; skipping suggestions.")
+        return []
+
+    valid = []
+    for idx, item in enumerate(parsed, start=1):
+        if len(valid) >= MAX_PROPOSED_TESTS:
+            break
+        if not isinstance(item, dict):
+            print(f"[WARN] Skipping malformed suggestion #{idx} (not an object).")
+            continue
+        missing = [f for f in REQUIRED_TEST_FIELDS if f not in item]
+        if missing:
+            print(f"[WARN] Skipping suggestion #{idx} (missing fields: {', '.join(missing)}).")
+            continue
+        name = str(item["name"]).strip()
+        category = str(item["category"]).strip()
+        http_method = str(item["http_method"]).strip().upper()
+        target = str(item["target"]).strip()
+        rationale = str(item["rationale"]).strip()
+        creates_resource = bool(item["creates_resource"])
+        cleanup_needed = str(item["cleanup_needed"]).strip()
+
+        if not name or not category or not target or http_method not in ("GET", "POST", "PUT", "DELETE"):
+            print(f"[WARN] Skipping suggestion #{idx} (invalid field values).")
+            continue
+
+        valid.append(
+            {
+                "name": name,
+                "category": category,
+                "http_method": http_method,
+                "target": target,
+                "rationale": rationale,
+                "creates_resource": creates_resource,
+                "cleanup_needed": cleanup_needed,
+            }
+        )
+
+    return valid
+
+
+def _extract_gemini_text(response_data):
+    """Safely extract concatenated text parts from a Gemini generateContent response."""
+    if not isinstance(response_data, dict):
+        return ""
+    candidates = response_data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    chunks = []
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            chunks.append(part["text"])
+    return "\n".join(chunks).strip()
+
+
+def request_test_suggestions(summary, env_path=".env", config=None):
+    """Call Gemini API (free tier) to propose new scope tests as strict JSON."""
+    ai_keys = load_ai_keys(env_path)
+    api_key = ai_keys.get("gemini_api_key", "")
+    safe_cfg = config if isinstance(config, dict) else {"gemini_api_key": api_key}
+
+    if not api_key:
+        print("[ERROR] GEMINI_API_KEY is missing in .env; cannot run planner.")
+        return []
+
+    model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    if not MODEL_NAME_RE.match(model):
+        print("[ERROR] GEMINI_MODEL contains invalid characters.")
+        return []
+
+    url = f"{GEMINI_API_BASE}/{model}:generateContent"
+    prompt_text = (
+        "Here is the compact JSON summary of our latest Shopify scope-audit report. "
+        "Suggest new non-destructive tests not already listed:\n\n"
+        + json.dumps(summary, indent=2)
+    )
+    payload = {
+        "systemInstruction": {"parts": [{"text": PLANNER_SYSTEM_INSTRUCTION}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "x-goog-api-key": api_key,
+            "User-Agent": USER_AGENT,
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SECONDS) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        print(
+            f"[ERROR] Gemini planner request failed with HTTP {exc.code}. "
+            "Check GEMINI_API_KEY and verify GEMINI_MODEL is available on free tier."
+        )
+        return []
+    except urllib.error.URLError as exc:
+        print(f"[ERROR] Network error calling Gemini API: {redact_text(exc.reason, safe_cfg)}")
+        return []
+    except Exception as exc:
+        print(f"[ERROR] Unexpected error calling Gemini API: {redact_text(exc, safe_cfg)}")
+        return []
+
+    try:
+        response_data = json.loads(raw_body)
+    except json.JSONDecodeError:
+        print("[ERROR] Gemini API returned invalid JSON envelope.")
+        return []
+
+    text = _extract_gemini_text(response_data)
+    if not text:
+        print("[WARN] Gemini API returned no text output.")
+        return []
+
+    return parse_proposed_tests(text)
+
+
+def print_proposed_tests(tests):
+    """Display planner-proposed tests cleanly for review (never executes them)."""
+    if not tests:
+        print("[INFO] No valid candidate tests proposed.")
+        return
+    print(f"\n[OK] Proposed candidate tests ({len(tests)}):")
+    for idx, t in enumerate(tests, start=1):
+        print(f"\n  {idx}. {t['name']}")
+        print(f"     Category : {t['category']} | Method: {t['http_method']}")
+        print(f"     Target   : {t['target']}")
+        print(f"     Rationale: {t['rationale']}")
+        print(f"     Creates? : {t['creates_resource']} | Cleanup: {t['cleanup_needed']}")
+
+
 def main():
     try:
         report_path, report_data = load_latest_report("report")
@@ -153,18 +365,11 @@ def main():
         sys.exit(1)
 
     print(f"[OK] Loaded latest report: {report_path}")
-    print("[OK] Defense-in-depth secret check passed (no secrets/tokens detected).")
-    print(f"  API version    : {summary['api_version']}")
-    print(f"  Expected scopes: {', '.join(summary['expected_scopes']) or '(none)'}")
-    counts = summary["summary"]
-    print(
-        f"  Counts         : total={counts.get('total', len(summary['tests']))}, "
-        f"safe={counts.get('safe', 0)}, suspicious={counts.get('suspicious', 0)}, "
-        f"skipped={counts.get('skipped', 0)}, error={counts.get('error', 0)}"
-    )
-    print(f"\nCompact test list ({len(summary['tests'])}):")
-    for idx, t in enumerate(summary["tests"], start=1):
-        print(f"  {idx:2d}. [{t['verdict']:10s}] [{t['category']:15s}] {t['name']}")
+    print("[OK] Defense-in-depth secret check passed.")
+    print("[INFO] Requesting candidate test suggestions from Gemini (free tier)...")
+
+    proposed = request_test_suggestions(summary)
+    print_proposed_tests(proposed)
 
 
 if __name__ == "__main__":
