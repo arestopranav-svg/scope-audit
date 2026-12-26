@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -13,9 +14,11 @@ from audit import USER_AGENT, load_ai_keys, load_dotenv, redact_text
 # FREE TIER ONLY — do NOT enable billing or switch to paid-only models.
 # Verify current free-tier model name in Google AI Studio if a 404/429 occurs.
 # Avoid deprecated models such as gemini-1.5-flash or gemini-2.0-flash.
-DEFAULT_GEMINI_MODEL = "gemini-helium"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_TIMEOUT_SECONDS = 30
+GEMINI_TIMEOUT_SECONDS = 60
+GEMINI_RETRY_WAIT_SECONDS = 3
+GEMINI_MAX_RETRIES = 1
 MAX_PROPOSED_TESTS = 5
 
 REPORT_NAME_RE = re.compile(r"^scope-audit-report-(\d{8}-\d{6})\.json$")
@@ -162,24 +165,25 @@ def load_latest_report(report_dir="report", env_path=".env"):
 
 
 def build_compact_summary(report_data):
-    """Extract a compact, LLM-safe summary (name, category, verdict per test)."""
-    tests = []
+    """Extract counts plus SUSPICIOUS findings only (compact LLM prompt)."""
+    suspicious = []
     for item in report_data.get("results", []):
         if not isinstance(item, dict):
             continue
-        tests.append(
-            {
-                "name": str(item.get("name", "")).strip(),
-                "category": str(item.get("category", "")).strip(),
-                "verdict": str(item.get("verdict", "")).strip(),
-            }
-        )
+        if str(item.get("verdict", "")).strip().upper() == "SUSPICIOUS":
+            suspicious.append(
+                {
+                    "name": str(item.get("name", "")).strip(),
+                    "category": str(item.get("category", "")).strip(),
+                    "verdict": "SUSPICIOUS",
+                }
+            )
 
     return {
         "api_version": str(report_data.get("api_version", "")).strip(),
         "expected_scopes": list(report_data.get("expected_scopes", [])),
         "summary": dict(report_data.get("summary", {})),
-        "tests": tests,
+        "suspicious": suspicious,
     }
 
 
@@ -290,7 +294,7 @@ def request_test_suggestions(summary, env_path=".env", config=None):
 
     url = f"{GEMINI_API_BASE}/{model}:generateContent"
     prompt_text = (
-        "Here is the compact JSON summary of our latest Shopify scope-audit report. "
+        "Here are the counts and SUSPICIOUS findings from our latest Shopify scope-audit report. "
         "Suggest new non-destructive tests not already listed:\n\n"
         + json.dumps(summary, indent=2)
     )
@@ -312,20 +316,47 @@ def request_test_suggestions(summary, env_path=".env", config=None):
         },
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SECONDS) as resp:
-            raw_body = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        print(
-            f"[ERROR] Gemini planner request failed with HTTP {exc.code}. "
-            "Check GEMINI_API_KEY and verify GEMINI_MODEL is available on free tier."
-        )
-        return []
-    except urllib.error.URLError as exc:
-        print(f"[ERROR] Network error calling Gemini API: {redact_text(exc.reason, safe_cfg)}")
-        return []
-    except Exception as exc:
-        print(f"[ERROR] Unexpected error calling Gemini API: {redact_text(exc, safe_cfg)}")
+    raw_body = None
+    max_attempts = GEMINI_MAX_RETRIES + 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SECONDS) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_raw = exc.read().decode("utf-8", errors="replace").strip()
+                if err_raw:
+                    err_body = redact_text(err_raw[:300], safe_cfg)
+            except Exception:
+                err_body = ""
+            detail = f" Body: {err_body}" if err_body else ""
+            print(
+                f"[ERROR] Gemini planner HTTP {exc.code} (attempt {attempt}/{max_attempts}, "
+                f"model={model}).{detail}"
+            )
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                print(f"[INFO] Retrying in {GEMINI_RETRY_WAIT_SECONDS}s...")
+                time.sleep(GEMINI_RETRY_WAIT_SECONDS)
+                continue
+            return []
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            print(
+                f"[ERROR] Gemini planner network/timeout error (attempt {attempt}/{max_attempts}, "
+                f"model={model}): {redact_text(reason, safe_cfg)}"
+            )
+            if attempt < max_attempts:
+                print(f"[INFO] Retrying in {GEMINI_RETRY_WAIT_SECONDS}s...")
+                time.sleep(GEMINI_RETRY_WAIT_SECONDS)
+                continue
+            return []
+        except Exception as exc:
+            print(f"[ERROR] Unexpected error calling Gemini API: {redact_text(exc, safe_cfg)}")
+            return []
+
+    if raw_body is None:
         return []
 
     try:
