@@ -479,6 +479,170 @@ def run_test_call(
         )
 
 
+def make_delete_cleanup(resource_key, delete_path_template, api_ver):
+    """Build a cleanup callback that deletes a resource created by a write test."""
+    def _cleanup(parsed, config, token):
+        if not isinstance(parsed, dict):
+            return "Skipped (response was not JSON)."
+        obj = parsed.get(resource_key)
+        resource_id = obj.get("id") if isinstance(obj, dict) else None
+        if resource_id is None or not str(resource_id).isdigit():
+            return "Skipped (no numeric resource ID returned)."
+        delete_endpoint = delete_path_template.format(ver=api_ver, id=resource_id)
+        del_status, _, del_err = api_request(
+            config=config,
+            token=token,
+            method="DELETE",
+            endpoint=delete_endpoint,
+        )
+        if del_status in (200, 204):
+            return f"Deleted test {resource_key} ID {resource_id}."
+        if del_status is None:
+            return f"DELETE failed for {resource_key} ID {resource_id} ({del_err})."
+        return f"DELETE returned HTTP {del_status} for {resource_key} ID {resource_id} (delete manually)."
+
+    return _cleanup
+
+
+def run_rest_tests(config, token):
+    """Run REST Admin API read and safe non-destructive write scope probes."""
+    ver = config["api_version"]
+    tag = int(time.time())
+
+    tests = [
+        # Scope probed: read_orders
+        {
+            "name": "Orders GET (read_orders)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/orders.json?status=any&limit=1",
+        },
+        # Scope probed: read_customers
+        {
+            "name": "Customers GET (read_customers)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/customers.json?limit=1",
+        },
+        # Scope probed: read_products
+        {
+            "name": "Products GET (read_products)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/products.json?limit=1",
+        },
+        # Scope probed: write_products (safe draft product, cleaned up immediately)
+        {
+            "name": "Products POST draft (write_products)",
+            "method": "POST",
+            "endpoint": f"/admin/api/{ver}/products.json",
+            "payload": {
+                "product": {
+                    "title": f"scope-audit-test-product-{tag}",
+                    "status": "draft",
+                    "body_html": "Temporary authorized scope audit test.",
+                }
+            },
+            "cleanup_fn": make_delete_cleanup(
+                "product",
+                "/admin/api/{ver}/products/{id}.json",
+                ver,
+            ),
+        },
+        # Scope probed: read_price_rules
+        {
+            "name": "Price Rules GET (read_price_rules)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/price_rules.json?limit=1",
+        },
+        # Scope probed: write_price_rules (far-future inactive rule, cleaned up immediately)
+        {
+            "name": "Price Rules POST test (write_price_rules)",
+            "method": "POST",
+            "endpoint": f"/admin/api/{ver}/price_rules.json",
+            "payload": {
+                "price_rule": {
+                    "title": f"scope-audit-test-rule-{tag}",
+                    "target_type": "line_item",
+                    "target_selection": "all",
+                    "allocation_method": "across",
+                    "value_type": "fixed_amount",
+                    "value": "-1.0",
+                    "customer_selection": "all",
+                    "starts_at": "2099-01-01T00:00:00Z",
+                    "ends_at": "2099-01-02T00:00:00Z",
+                }
+            },
+            "cleanup_fn": make_delete_cleanup(
+                "price_rule",
+                "/admin/api/{ver}/price_rules/{id}.json",
+                ver,
+            ),
+        },
+        # Scope probed: read_themes
+        {
+            "name": "Themes GET (read_themes)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/themes.json",
+        },
+        # Scope probed: read_webhooks
+        {
+            "name": "Webhooks GET (read_webhooks)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/webhooks.json?limit=1",
+        },
+        # Scope probed: read_gift_cards
+        {
+            "name": "Gift Cards GET (read_gift_cards)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/gift_cards.json?limit=1",
+        },
+        # Scope probed: read_draft_orders
+        {
+            "name": "Draft Orders GET (read_draft_orders)",
+            "method": "GET",
+            "endpoint": f"/admin/api/{ver}/draft_orders.json?limit=1",
+        },
+        # Scope probed: write_draft_orders ($0 draft with no email, cleaned up immediately)
+        {
+            "name": "Draft Orders POST test (write_draft_orders)",
+            "method": "POST",
+            "endpoint": f"/admin/api/{ver}/draft_orders.json",
+            "payload": {
+                "draft_order": {
+                    "line_items": [
+                        {
+                            "title": f"scope-audit-test-item-{tag}",
+                            "price": "0.00",
+                            "quantity": 1,
+                        }
+                    ],
+                    "note": "Temporary authorized scope audit test.",
+                }
+            },
+            "cleanup_fn": make_delete_cleanup(
+                "draft_order",
+                "/admin/api/{ver}/draft_orders/{id}.json",
+                ver,
+            ),
+        },
+    ]
+
+    results = []
+    print("\n--- Step 5: REST Scope Tests ---")
+    for spec in tests:
+        res = run_test_call(
+            config=config,
+            token=token,
+            name=spec["name"],
+            category="REST",
+            method=spec["method"],
+            endpoint=spec["endpoint"],
+            payload=spec.get("payload"),
+            cleanup_fn=spec.get("cleanup_fn"),
+        )
+        print_result(res)
+        results.append(res)
+    return results
+
+
 def print_result(result):
     """Print one test result, visually highlighting SUSPICIOUS findings."""
     status_str = str(result["actual_status"]) if result["actual_status"] is not None else "ERR"
@@ -516,18 +680,9 @@ def main():
 
     print("[OK] Token acquired (stored in memory only; never printed or saved).")
 
-    # Temporary Step 4 smoke check (replaced by full suites in Steps 5-10)
-    print("\n[INFO] Running Step 4 framework smoke check...")
-    api_ver = config["api_version"]
-    result = run_test_call(
-        config=config,
-        token=token,
-        name="Framework smoke check (orders GET)",
-        category="REST",
-        method="GET",
-        endpoint=f"/admin/api/{api_ver}/orders.json?limit=1",
-    )
-    print_result(result)
+    results = []
+    results.extend(run_rest_tests(config, token))
+    print(f"\n[INFO] Completed {len(results)} test(s) so far.")
 
 
 if __name__ == "__main__":
