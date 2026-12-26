@@ -51,3 +51,17 @@ EXPECTED_SCOPES=read_products
 # Optional overrides
 # SHOPIFY_API_VERSION=2026-07
 # OLD_API_VERSIONS=2024-04,2024-10
+
+
+## v2 - AI-Assisted Test Suggestions
+
+Flow: PLANNER (Gemini) -> HUMAN APPROVAL -> CHECKER (Groq) -> RUNNER (v1 engine)
+
+- GEMINI_API_KEY and GROQ_API_KEY go in .env only, never committed or printed
+- Optional: GROQ_MODEL=openai/gpt-oss-20b
+- Free tier only for both APIs, no paid plan or card
+- Every AI-suggested test needs explicit human approval before it runs
+- Checker is fail-closed, runner only runs approved and checker-passed tests
+- Results are tagged ai_suggested=true in the JSON report
+
+Run: python3 v2_main.py
