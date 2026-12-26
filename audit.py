@@ -54,6 +54,10 @@ def redact_text(text, config, token=None, extra_sensitive=None):
         config.get("store", "").replace(".myshopify.com", ""),
         config.get("client_id", ""),
         config.get("client_secret", ""),
+        config.get("gemini_api_key", ""),
+        config.get("groq_api_key", ""),
+        os.environ.get("GEMINI_API_KEY", ""),
+        os.environ.get("GROQ_API_KEY", ""),
         token or "",
     ]
     if extra_sensitive:
@@ -178,6 +182,18 @@ def load_config():
         "api_version": api_version,
     }
 
+
+
+def load_ai_keys(path=".env"):
+    """Load optional v2 AI keys from .env using v1's loader (free tier only).
+
+    Keys are never printed, hardcoded, or written to reports/git.
+    """
+    load_dotenv(path)
+    return {
+        "gemini_api_key": os.environ.get("GEMINI_API_KEY", "").strip(),
+        "groq_api_key": os.environ.get("GROQ_API_KEY", "").strip(),
+    }
 
 def acquire_access_token(config):
     """Request an Admin API access token via OAuth client_credentials grant."""
