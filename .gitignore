@@ -1,0 +1,6 @@
+.env
+*.token
+report/*.json
+!report/.gitkeep
+__pycache__/
+*.pyc
