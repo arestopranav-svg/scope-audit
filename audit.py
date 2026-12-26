@@ -13,6 +13,7 @@ import urllib.request
 
 from graphql_tests import run_graphql_tests
 from metafield_tests import run_metafield_tests
+from cross_store_tests import run_cross_store_tests
 
 API_DELAY_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 15
@@ -687,6 +688,7 @@ def main():
     results.extend(run_rest_tests(config, token))
     results.extend(run_graphql_tests(config, token, run_test_call, print_result, api_request))
     results.extend(run_metafield_tests(config, token, run_test_call, print_result, api_request, make_result))
+    results.extend(run_cross_store_tests(config, token, normalize_store, STORE_DOMAIN_RE, run_test_call, print_result, make_result))
     print(f"\n[INFO] Completed {len(results)} test(s) so far.")
 
 
