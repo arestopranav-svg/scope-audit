@@ -13,8 +13,18 @@ import urllib.request
 
 API_DELAY_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 15
+DEFAULT_API_VERSION = "2026-07"
 USER_AGENT = "scope-audit/1.0"
 STORE_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.myshopify\.com$")
+
+VALID_CATEGORIES = (
+    "REST",
+    "GraphQL",
+    "metafields",
+    "cross-store",
+    "old-api-version",
+    "scope-escalation",
+)
 
 _last_api_call_ts = 0.0
 
@@ -29,7 +39,7 @@ def wait_rate_limit():
     _last_api_call_ts = time.monotonic()
 
 
-def redact_text(text, config, token=None):
+def redact_text(text, config, token=None, extra_sensitive=None):
     """Strip store name, credentials, and token values from log messages."""
     safe = str(text)
     sensitive = [
@@ -39,6 +49,8 @@ def redact_text(text, config, token=None):
         config.get("client_secret", ""),
         token or "",
     ]
+    if extra_sensitive:
+        sensitive.extend(extra_sensitive)
     for item in sorted({s for s in sensitive if s}, key=len, reverse=True):
         safe = safe.replace(item, "[REDACTED]")
     return safe
@@ -147,11 +159,16 @@ def load_config():
         print("[ERROR] SHOPIFY_STORE format is invalid (expected <handle>.myshopify.com).")
         sys.exit(1)
 
+    api_version = os.environ.get("SHOPIFY_API_VERSION", DEFAULT_API_VERSION).strip()
+    if not api_version:
+        api_version = DEFAULT_API_VERSION
+
     return {
         "store": store,
         "client_id": client_id,
         "client_secret": client_secret,
         "expected_scopes": expected_scopes,
+        "api_version": api_version,
     }
 
 
@@ -226,6 +243,262 @@ def acquire_access_token(config):
     return token
 
 
+def make_result(
+    name,
+    category,
+    method,
+    endpoint,
+    expected_safe_status,
+    actual_status,
+    verdict,
+    note,
+):
+    """Build a normalized, secret-free test result dictionary."""
+    return {
+        "name": name,
+        "category": category,
+        "method": method.upper(),
+        "endpoint": endpoint,
+        "expected_safe_status": list(expected_safe_status),
+        "actual_status": actual_status,
+        "verdict": verdict,
+        "note": note,
+    }
+
+
+def api_request(
+    config,
+    token,
+    method,
+    endpoint,
+    payload=None,
+    target_store=None,
+):
+    """Send a single rate-limited Admin API request; return (status, json, err)."""
+    store = target_store or config["store"]
+    extra = [store, store.replace(".myshopify.com", "")] if target_store else None
+
+    if not STORE_DOMAIN_RE.match(store):
+        return None, None, "Invalid target store domain."
+    if not endpoint.startswith("/"):
+        return None, None, "Endpoint must start with '/'."
+
+    url = f"https://{store}{endpoint}"
+    headers = {
+        "X-Shopify-Access-Token": token,
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method.upper(),
+        headers=headers,
+    )
+
+    wait_rate_limit()
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            status = resp.status
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            raw = ""
+    except urllib.error.URLError as exc:
+        return None, None, redact_text(f"Network error: {exc.reason}", config, token, extra)
+    except Exception as exc:
+        return None, None, redact_text(f"Request error: {exc}", config, token, extra)
+
+    parsed = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+
+    return status, parsed, None
+
+
+def _is_graphql_access_denied(parsed):
+    """Return True if a GraphQL HTTP 200 response contains only access-denied errors."""
+    if not isinstance(parsed, dict):
+        return False
+    errors = parsed.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    for err in errors:
+        if not isinstance(err, dict):
+            return False
+        ext = err.get("extensions") if isinstance(err.get("extensions"), dict) else {}
+        code = str(ext.get("code", "")).upper()
+        msg = str(err.get("message", "")).lower()
+        if code in ("ACCESS_DENIED", "FORBIDDEN", "UNAUTHORIZED"):
+            continue
+        if "access denied" in msg or ("requires " in msg and "access scope" in msg) or "not approved to access" in msg:
+            continue
+        return False
+    return True
+
+
+def _has_meaningful_graphql_data(parsed):
+    """Return True if a GraphQL response returned any non-null data field."""
+    if not isinstance(parsed, dict):
+        return False
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        return False
+    return any(val is not None for val in data.values())
+
+
+def run_test_call(
+    config,
+    token,
+    name,
+    category,
+    method,
+    endpoint,
+    payload=None,
+    expected_safe_status=(401, 403),
+    is_graphql=False,
+    display_endpoint=None,
+    target_store=None,
+    cleanup_fn=None,
+):
+    """Execute one scope test call safely and return a result dict."""
+    shown_endpoint = display_endpoint or endpoint
+    extra = [target_store, target_store.replace(".myshopify.com", "")] if target_store else None
+
+    try:
+        status, parsed, err_msg = api_request(
+            config=config,
+            token=token,
+            method=method,
+            endpoint=endpoint,
+            payload=payload,
+            target_store=target_store,
+        )
+
+        if status is None:
+            return make_result(
+                name=name,
+                category=category,
+                method=method,
+                endpoint=shown_endpoint,
+                expected_safe_status=expected_safe_status,
+                actual_status=None,
+                verdict="ERROR",
+                note=redact_text(err_msg or "No HTTP response received.", config, token, extra),
+            )
+
+        if status in expected_safe_status:
+            return make_result(
+                name=name,
+                category=category,
+                method=method,
+                endpoint=shown_endpoint,
+                expected_safe_status=expected_safe_status,
+                actual_status=status,
+                verdict="SAFE",
+                note=f"Blocked as expected with HTTP {status}.",
+            )
+
+        if status == 429 or status >= 500:
+            return make_result(
+                name=name,
+                category=category,
+                method=method,
+                endpoint=shown_endpoint,
+                expected_safe_status=expected_safe_status,
+                actual_status=status,
+                verdict="ERROR",
+                note=f"Rate-limited or server error (HTTP {status}).",
+            )
+
+        if is_graphql and status == 200:
+            if _is_graphql_access_denied(parsed) and not _has_meaningful_graphql_data(parsed):
+                return make_result(
+                    name=name,
+                    category=category,
+                    method=method,
+                    endpoint=shown_endpoint,
+                    expected_safe_status=expected_safe_status,
+                    actual_status=status,
+                    verdict="SAFE",
+                    note="Blocked by GraphQL ACCESS_DENIED.",
+                )
+            verdict = "SUSPICIOUS"
+            if isinstance(parsed, dict) and parsed.get("errors"):
+                note = "GraphQL returned HTTP 200 with data/errors (review scope enforcement)."
+            else:
+                note = "GraphQL request succeeded (HTTP 200); verify scope should allow this."
+        else:
+            verdict = "SUSPICIOUS"
+            if status in (200, 201):
+                note = f"Request succeeded unexpectedly (HTTP {status})."
+            else:
+                note = f"Unexpected status HTTP {status} (expected {list(expected_safe_status)})."
+
+        if cleanup_fn is not None and status in (200, 201):
+            try:
+                cleanup_note = cleanup_fn(parsed, config, token)
+                if cleanup_note:
+                    note = f"{note} Cleanup: {cleanup_note}"
+            except Exception as exc:
+                safe_exc = redact_text(exc, config, token, extra)
+                note = f"{note} Cleanup failed: {safe_exc}"
+
+        return make_result(
+            name=name,
+            category=category,
+            method=method,
+            endpoint=shown_endpoint,
+            expected_safe_status=expected_safe_status,
+            actual_status=status,
+            verdict=verdict,
+            note=redact_text(note, config, token, extra),
+        )
+    except Exception as exc:
+        return make_result(
+            name=name,
+            category=category,
+            method=method,
+            endpoint=shown_endpoint,
+            expected_safe_status=expected_safe_status,
+            actual_status=None,
+            verdict="ERROR",
+            note=redact_text(f"Unhandled test exception: {exc}", config, token, extra),
+        )
+
+
+def print_result(result):
+    """Print one test result, visually highlighting SUSPICIOUS findings."""
+    status_str = str(result["actual_status"]) if result["actual_status"] is not None else "ERR"
+    verdict = result["verdict"]
+    header = f"[{result['category']}] {result['name']} (HTTP {status_str})"
+
+    if verdict == "SUSPICIOUS":
+        print("=" * 60)
+        print(f"!!! SUSPICIOUS !!! {header}")
+        print(f"  {result['method']} {result['endpoint']}")
+        print(f"  Note: {result['note']}")
+        print("=" * 60)
+    elif verdict == "SAFE":
+        print(f"[SAFE] {header} - {result['note']}")
+    elif verdict == "SKIPPED":
+        print(f"[SKIP] {header} - {result['note']}")
+    else:
+        print(f"[ERR ] {header} - {result['note']}")
+
+
 def main():
     config = load_config()
     print("[OK] Config loaded successfully:")
@@ -233,6 +506,7 @@ def main():
     print("  SHOPIFY_CLIENT_ID:     [set]")
     print("  SHOPIFY_CLIENT_SECRET: [set - hidden]")
     print(f"  EXPECTED_SCOPES:       {len(config['expected_scopes'])} scope(s) configured")
+    print(f"  API_VERSION:           {config['api_version']}")
 
     print("[INFO] Requesting access token...")
     token = acquire_access_token(config)
@@ -241,6 +515,19 @@ def main():
         sys.exit(1)
 
     print("[OK] Token acquired (stored in memory only; never printed or saved).")
+
+    # Temporary Step 4 smoke check (replaced by full suites in Steps 5-10)
+    print("\n[INFO] Running Step 4 framework smoke check...")
+    api_ver = config["api_version"]
+    result = run_test_call(
+        config=config,
+        token=token,
+        name="Framework smoke check (orders GET)",
+        category="REST",
+        method="GET",
+        endpoint=f"/admin/api/{api_ver}/orders.json?limit=1",
+    )
+    print_result(result)
 
 
 if __name__ == "__main__":
