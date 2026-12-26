@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from graphql_tests import run_graphql_tests
+
 API_DELAY_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 15
 DEFAULT_API_VERSION = "2026-07"
@@ -682,6 +684,7 @@ def main():
 
     results = []
     results.extend(run_rest_tests(config, token))
+    results.extend(run_graphql_tests(config, token, run_test_call, print_result, api_request))
     print(f"\n[INFO] Completed {len(results)} test(s) so far.")
 
 
