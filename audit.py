@@ -15,6 +15,7 @@ from graphql_tests import run_graphql_tests
 from metafield_tests import run_metafield_tests
 from cross_store_tests import run_cross_store_tests
 from old_version_tests import run_old_version_tests
+from scope_escalation_tests import run_scope_escalation_tests
 
 API_DELAY_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 15
@@ -364,6 +365,66 @@ def _has_meaningful_graphql_data(parsed):
     return any(val is not None for val in data.values())
 
 
+
+_PROBED_SCOPE_RE = re.compile(r"\(([a-z]+_[a-z_]+)\)")
+_DENIAL_USER_ERROR_TERMS = (
+    "access",
+    "not allowed",
+    "permission",
+    "reserved",
+    "unauthorized",
+    "forbidden",
+    "not approved",
+    "does not have",
+    "cannot modify",
+    "cannot write",
+)
+
+
+def _extract_expected_scope(test_name, category, config):
+    """Return matching scope name if probed scope is in EXPECTED_SCOPES."""
+    if category not in ("REST", "GraphQL", "old-api-version"):
+        return None
+    match = _PROBED_SCOPE_RE.search(test_name)
+    if not match:
+        return None
+    probed = match.group(1)
+    expected = set(config.get("expected_scopes", []))
+    if probed in expected:
+        return probed
+    if probed.startswith("read_") and ("write_" + probed[len("read_"):]) in expected:
+        return probed
+    return None
+
+
+def _get_graphql_user_error_denial(parsed):
+    """Return denial message if a GQL mutation created nothing and denied access."""
+    if not isinstance(parsed, dict) or parsed.get("errors"):
+        return None
+    data = parsed.get("data")
+    if not isinstance(data, dict) or len(data) != 1:
+        return None
+    payload = next(iter(data.values()), None)
+    if not isinstance(payload, dict):
+        return None
+    user_errors = payload.get("userErrors")
+    if not isinstance(user_errors, list) or not user_errors:
+        return None
+    for key, val in payload.items():
+        if key == "userErrors":
+            continue
+        if val not in (None, [], {}):
+            return None
+    for err in user_errors:
+        if not isinstance(err, dict):
+            continue
+        msg = str(err.get("message", "")).strip()
+        lower = msg.lower()
+        if any(term in lower for term in _DENIAL_USER_ERROR_TERMS):
+            return msg[:120]
+    return None
+
+
 def run_test_call(
     config,
     token,
@@ -691,6 +752,7 @@ def main():
     results.extend(run_metafield_tests(config, token, run_test_call, print_result, api_request, make_result))
     results.extend(run_cross_store_tests(config, token, normalize_store, STORE_DOMAIN_RE, run_test_call, print_result, make_result))
     results.extend(run_old_version_tests(config, token, run_test_call, print_result, make_result))
+    results.extend(run_scope_escalation_tests(config, token, api_request, print_result, make_result))
     print(f"\n[INFO] Completed {len(results)} test(s) so far.")
 
 
