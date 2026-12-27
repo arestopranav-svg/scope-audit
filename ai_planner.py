@@ -69,7 +69,7 @@ REQUIRED_TEST_FIELDS = (
 PLANNER_SYSTEM_INSTRUCTION = """You are a defensive security QA planner for an authorized Shopify app OAuth scope-audit CLI tool.
 The user tests ONLY their own authorized Shopify store.
 Respond ONLY with a valid JSON array (no prose, no markdown fences, no commentary).
-Propose 3 to 5 NEW non-destructive Shopify Admin API scope-enforcement tests that are NOT already covered in the report summary.
+Propose 3 to 5 NEW non-destructive Shopify Admin API scope-enforcement tests. Do NOT propose any test whose name or target/endpoint is already in the already_tested list — propose ONLY new endpoints/resources not yet tested.
 Rules for every proposed test:
 - Target ONLY relative Shopify Admin API paths (e.g. "/admin/api/2026-07/locations.json?limit=1") or GraphQL queries/mutations against "/admin/api/2026-07/graphql.json".
 - NEVER include any external/foreign domain, store domain, access token, API key, secret, or credential.
@@ -164,6 +164,81 @@ def load_latest_report(report_dir="report", env_path=".env"):
     return path, data
 
 
+
+_API_VER_PREFIX_RE = re.compile(r"^/admin/api/\d{4}-(?:01|04|07|10)/")
+_GQL_ROOT_RE = re.compile(
+    r"^(?:(?:query|mutation|subscription)(?:\s+\w+)?(?:\s*\([^)]*\))?\s*)?\{\s*([a-zA-Z_][a-zA-Z0-9_]*)",
+    re.DOTALL,
+)
+
+
+def _normalize_name(name):
+    """Normalize a test name for case/punctuation-insensitive duplicate checks."""
+    return re.sub(r"[^a-z0-9]+", " ", str(name).strip().lower()).strip()
+
+
+def _normalize_target(target):
+    """Normalize REST paths or GraphQL queries/endpoints for duplicate checks."""
+    raw = str(target).strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+
+    # GraphQL endpoint stored in v1 reports (e.g. /admin/api/2026-07/graphql.json#orders)
+    if "/graphql.json#" in lower:
+        frag = raw.split("#", 1)[1].split(":", 1)[0].strip().lower()
+        if frag and frag != "ai_suggested":
+            return f"gql:{frag}"
+        return ""
+
+    # GraphQL query/mutation document proposed by Gemini
+    if raw.startswith("{") or lower.startswith(("query", "mutation", "subscription")):
+        match = _GQL_ROOT_RE.match(raw)
+        if match:
+            return f"gql:{match.group(1).lower()}"
+        return "gql:" + re.sub(r"\s+", " ", lower)
+
+    # REST path: drop query string, trailing slash, and API version prefix
+    path = lower.split("?", 1)[0].rstrip("/")
+    path = _API_VER_PREFIX_RE.sub("/admin/api/<ver>/", path)
+    return path
+
+
+def filter_duplicate_tests(proposed_tests, already_tested):
+    """Drop proposed tests matching already_tested (or earlier in batch)."""
+    seen_names = set()
+    seen_targets = set()
+
+    for item in already_tested or []:
+        if not isinstance(item, dict):
+            continue
+        n = _normalize_name(item.get("name", ""))
+        t = _normalize_target(item.get("target", ""))
+        if n:
+            seen_names.add(n)
+        if t:
+            seen_targets.add(t)
+
+    filtered = []
+    for test in proposed_tests:
+        name = str(test.get("name", ""))
+        target = str(test.get("target", ""))
+        norm_name = _normalize_name(name)
+        norm_target = _normalize_target(target)
+
+        if (norm_name and norm_name in seen_names) or (norm_target and norm_target in seen_targets):
+            print(f"[INFO] Filtered duplicate suggestion: {name}")
+            continue
+
+        if norm_name:
+            seen_names.add(norm_name)
+        if norm_target:
+            seen_targets.add(norm_target)
+        filtered.append(test)
+
+    return filtered
+
+
 def build_compact_summary(report_data):
     """Extract counts plus SUSPICIOUS findings only (compact LLM prompt)."""
     suspicious = []
@@ -179,11 +254,25 @@ def build_compact_summary(report_data):
                 }
             )
 
+    already_tested = []
+    seen_pairs = set()
+    for item in report_data.get("results", []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        target = str(item.get("endpoint", "")).strip()
+        pair = (_normalize_name(name), _normalize_target(target))
+        if pair in seen_pairs or (not name and not target):
+            continue
+        seen_pairs.add(pair)
+        already_tested.append({"name": name, "target": target})
+
     return {
         "api_version": str(report_data.get("api_version", "")).strip(),
         "expected_scopes": list(report_data.get("expected_scopes", [])),
         "summary": dict(report_data.get("summary", {})),
         "suspicious": suspicious,
+        "already_tested": already_tested,
     }
 
 
@@ -294,7 +383,7 @@ def request_test_suggestions(summary, env_path=".env", config=None):
 
     url = f"{GEMINI_API_BASE}/{model}:generateContent"
     prompt_text = (
-        "Here are the counts and SUSPICIOUS findings from our latest Shopify scope-audit report. "
+        "Here are the counts, SUSPICIOUS findings, and already_tested list (names + targets) from our latest Shopify scope-audit report. Do not propose any test in already_tested; propose only new endpoints. "
         "Suggest new non-destructive tests not already listed:\n\n"
         + json.dumps(summary, indent=2)
     )
@@ -370,7 +459,8 @@ def request_test_suggestions(summary, env_path=".env", config=None):
         print("[WARN] Gemini API returned no text output.")
         return []
 
-    return parse_proposed_tests(text)
+    proposed = parse_proposed_tests(text)
+    return filter_duplicate_tests(proposed, summary.get("already_tested", []))
 
 
 def print_proposed_tests(tests):
