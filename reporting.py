@@ -64,6 +64,24 @@ def _is_baseline_endpoint(res):
     return False
 
 
+
+def _is_shop_metafield_write(res):
+    """Return True for REST metafields.json POST or GQL metafieldsSet shop writes."""
+    if str(res.get("category", "")).strip().lower() != "metafields":
+        return False
+    name_lower = str(res.get("name", "")).strip().lower()
+    if "foreign-app-owned" in name_lower:
+        return False
+    method = str(res.get("method", "")).strip().upper()
+    endpoint = str(res.get("endpoint", "")).strip().lower()
+    path_only = endpoint.split("?", 1)[0].rstrip("/")
+    if method == "POST" and path_only.endswith("/metafields.json"):
+        return True
+    if "metafieldsset" in endpoint or "metafieldsset" in name_lower:
+        return True
+    return False
+
+
 def reconcile_verdicts(results, config):
     """Apply final EXPECTED_SCOPES and GraphQL userError denial verdict rules."""
     expected_lower = {
@@ -140,6 +158,19 @@ def reconcile_verdicts(results, config):
                 fixed_user_err += 1
                 reconciled.append(res)
                 continue
+
+        # Rule 2b: Shop-owner metafield writes (no write_shop scope) -> BASELINE
+        if (
+            verdict == "SUSPICIOUS"
+            and status in (200, 201)
+            and "data/errors" not in note.lower()
+            and _is_shop_metafield_write(res)
+        ):
+            res["verdict"] = "BASELINE"
+            res["note"] = "shop metafields have no write_shop scope, verified intended"
+            fixed_baseline += 1
+            reconciled.append(res)
+            continue
 
         # Rule 3: HTTP 404 on a GET scope test returned no data -> INCONCLUSIVE
         if (
