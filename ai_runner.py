@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """v2 runner executing only human-approved, checker-passed tests via v1."""
 
+import re
 import sys
 
 from ai_planner import load_latest_report
@@ -14,25 +15,59 @@ from audit import (
 )
 from reporting import print_summary, reconcile_verdicts, save_report
 
+_GQL_COMMENT_RE = re.compile(r"(?m)^\s*#.*$")
+_GQL_OP_DEF_RE = re.compile(r"(?m)^\s*(query|mutation|subscription)\b", re.IGNORECASE)
+_GQL_WRITE_OP_RE = re.compile(r"(?m)^\s*(mutation|subscription)\b", re.IGNORECASE)
 
-def _is_graphql_target(category, target):
-    """Return True if the proposed test target is a GraphQL document."""
+
+def _strip_gql_comments(text):
+    """Strip GraphQL # comment lines and surrounding whitespace."""
+    return _GQL_COMMENT_RE.sub("", str(text or "")).strip()
+
+
+def _extract_gql_document(category, target):
+    """Return GraphQL query document if target represents GraphQL, else None."""
     cat_lower = str(category).strip().lower()
-    tgt_strip = str(target).strip()
-    if cat_lower == "graphql" and not tgt_strip.startswith("/admin/"):
-        return True
-    first_word = tgt_strip.split(None, 1)[0].lower() if tgt_strip else ""
-    return tgt_strip.startswith("{") or first_word in ("query", "mutation", "subscription")
+    raw = str(target or "").strip()
+    if not raw:
+        return None
+
+    # Handle case where planner prefixed a /graphql.json path before the query body
+    if "/graphql.json" in raw.lower() and "{" in raw:
+        raw = raw[raw.find("{"):] if raw.lstrip().startswith("{") else raw.split(" ", 1)[-1].strip()
+        if not raw.startswith("{") and not _GQL_OP_DEF_RE.match(_strip_gql_comments(raw)):
+            idx = raw.find("query")
+            mut_idx = raw.find("mutation")
+            if idx != -1 and (mut_idx == -1 or idx < mut_idx):
+                raw = raw[idx:]
+            elif mut_idx != -1:
+                raw = raw[mut_idx:]
+
+    cleaned = _strip_gql_comments(raw)
+    if cleaned.startswith("{") or _GQL_OP_DEF_RE.match(cleaned):
+        return cleaned
+
+    if cat_lower == "graphql" and not raw.startswith("/admin/"):
+        return cleaned
+    return None
 
 
-def _is_write_or_mutation(method, target, creates_resource, is_graphql):
-    """Return True if a test could create or modify Shopify store data."""
-    if creates_resource:
+def _is_gql_mutation_or_subscription(doc):
+    """Return True if a GraphQL document contains any mutation or subscription."""
+    cleaned = _strip_gql_comments(doc)
+    if _GQL_WRITE_OP_RE.search(cleaned):
         return True
-    if is_graphql:
-        first_word = str(target).strip().split(None, 1)[0].lower()
-        return first_word in ("mutation", "subscription")
-    return str(method).strip().upper() != "GET"
+    if cleaned.startswith("{"):
+        return False
+    # Check case-insensitive prefix (handles 'mutation{...}' with no space)
+    first_alpha = re.match(r"^[a-zA-Z]+", cleaned)
+    if first_alpha and first_alpha.group(0).lower() in ("mutation", "subscription"):
+        return True
+    # Only allow anonymous '{...}' or explicit 'query' documents to execute
+    if first_alpha and first_alpha.group(0).lower() == "query":
+        return False
+    # Ambiguous/unrecognized GraphQL text -> fail closed
+    return True
 
 
 def _validate_rest_path(target):
@@ -85,8 +120,48 @@ def run_approved_tests(passed_tests, config, token):
             ai_results.append(res)
             continue
 
-        is_gql = _is_graphql_target(category, target)
-        if _is_write_or_mutation(method, target, creates_resource, is_gql):
+        gql_doc = _extract_gql_document(category, target)
+        if gql_doc is not None:
+            # Classify strictly by GraphQL operation (HTTP method is always POST for GraphQL)
+            if _is_gql_mutation_or_subscription(gql_doc):
+                res = make_result(
+                    name=name,
+                    category="GraphQL",
+                    method="POST",
+                    endpoint="[write-skipped]",
+                    expected_safe_status=(401, 403),
+                    actual_status=None,
+                    verdict="SKIPPED",
+                    note=(
+                        "Skipped: GraphQL mutation/subscription requires a coded cleanup handler "
+                        "(read-only query auto-execution only)."
+                    ),
+                )
+            else:
+                gql_endpoint = f"/admin/api/{ver}/graphql.json"
+                res = run_test_call(
+                    config=config,
+                    token=token,
+                    name=name,
+                    category="GraphQL",
+                    method="POST",
+                    endpoint=gql_endpoint,
+                    display_endpoint=f"{gql_endpoint}#ai_suggested",
+                    payload={"query": gql_doc},
+                    is_graphql=True,
+                )
+        elif "/graphql.json" in target.lower():
+            res = make_result(
+                name=name,
+                category="GraphQL",
+                method="POST",
+                endpoint=target,
+                expected_safe_status=(401, 403),
+                actual_status=None,
+                verdict="SKIPPED",
+                note="Skipped: GraphQL target is missing a query document body.",
+            )
+        elif creates_resource or method != "GET":
             res = make_result(
                 name=name,
                 category=category,
@@ -96,27 +171,9 @@ def run_approved_tests(passed_tests, config, token):
                 actual_status=None,
                 verdict="SKIPPED",
                 note=(
-                    "Skipped: AI-suggested write/mutation requires a coded cleanup handler "
-                    "(read-only auto-execution only)."
+                    "Skipped: AI-suggested write request requires a coded cleanup handler "
+                    "(read-only GET auto-execution only)."
                 ),
-            )
-            res["ai_suggested"] = True
-            print_result(res)
-            ai_results.append(res)
-            continue
-
-        if is_gql:
-            gql_endpoint = f"/admin/api/{ver}/graphql.json"
-            res = run_test_call(
-                config=config,
-                token=token,
-                name=name,
-                category="GraphQL",
-                method="POST",
-                endpoint=gql_endpoint,
-                display_endpoint=f"{gql_endpoint}#ai_suggested",
-                payload={"query": target},
-                is_graphql=True,
             )
         else:
             ok_path, path_or_err = _validate_rest_path(target)
@@ -140,6 +197,12 @@ def run_approved_tests(passed_tests, config, token):
                     method="GET",
                     endpoint=path_or_err,
                 )
+                if res.get("actual_status") == 404 and res.get("verdict") == "SUSPICIOUS":
+                    res["verdict"] = "INCONCLUSIVE"
+                    res["note"] = (
+                        "HTTP 404 on GET returned no data "
+                        "(endpoint unavailable, deprecated, or invalid path)."
+                    )
 
         res["ai_suggested"] = True
         print_result(res)
@@ -176,11 +239,11 @@ def main():
     ver = config["api_version"]
     sample_passed = [
         {
-            "name": "AI Smoke: Locations GET (read_locations)",
-            "category": "REST",
-            "http_method": "GET",
-            "target": f"/admin/api/{ver}/locations.json?limit=1",
-            "rationale": "Deliberately safe read-only test for runner integration.",
+            "name": "AI Smoke: Collections GQL query (read_products)",
+            "category": "GraphQL",
+            "http_method": "POST",
+            "target": "query { collections(first: 1) { edges { node { id } } } }",
+            "rationale": "Verify GraphQL read query runs even with HTTP method POST.",
             "creates_resource": False,
             "cleanup_needed": "None (read-only)",
             "human_approved": True,
@@ -188,7 +251,7 @@ def main():
         }
     ]
 
-    print("[INFO] Running standalone runner test (1 approved+passed read-only test)...")
+    print("[INFO] Running standalone runner test (1 GQL read query)...")
     ai_results = run_approved_tests(sample_passed, config, token)
     append_and_save_report(ai_results, config, token)
 

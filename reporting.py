@@ -43,6 +43,7 @@ def reconcile_verdicts(results, config):
     reconciled = []
     fixed_expected = 0
     fixed_user_err = 0
+    fixed_404 = 0
 
     for item in results:
         res = dict(item)
@@ -88,13 +89,28 @@ def reconcile_verdicts(results, config):
                 reconciled.append(res)
                 continue
 
+        # Rule 3: HTTP 404 on a GET scope test returned no data -> INCONCLUSIVE
+        if (
+            verdict == "SUSPICIOUS"
+            and str(res.get("method", "")).upper() == "GET"
+            and status == 404
+        ):
+            res["verdict"] = "INCONCLUSIVE"
+            res["note"] = (
+                "HTTP 404 on GET returned no data (endpoint unavailable, deprecated, or invalid path)."
+            )
+            fixed_404 += 1
+            reconciled.append(res)
+            continue
+
         reconciled.append(res)
 
-    if fixed_expected or fixed_user_err:
+    if fixed_expected or fixed_user_err or fixed_404:
         print(
             f"\n[INFO] Verdict reconciliation updated "
             f"{fixed_expected} expected-scope result(s) and "
-            f"{fixed_user_err} GraphQL userError denial(s) to SAFE."
+            f"{fixed_user_err} GraphQL userError denial(s) to SAFE, "
+            f"{fixed_404} GET HTTP 404 result(s) to INCONCLUSIVE."
         )
 
     return reconciled
@@ -120,6 +136,7 @@ def build_summary(results):
         "total": len(results),
         "safe": sum(1 for r in results if r.get("verdict") == "SAFE"),
         "suspicious": sum(1 for r in results if r.get("verdict") == "SUSPICIOUS"),
+        "inconclusive": sum(1 for r in results if r.get("verdict") == "INCONCLUSIVE"),
         "skipped": sum(1 for r in results if r.get("verdict") == "SKIPPED"),
         "error": sum(1 for r in results if r.get("verdict") == "ERROR"),
     }
@@ -161,6 +178,7 @@ def print_summary(results, summary, report_path):
     print(f"  Total tests : {summary['total']}")
     print(f"  SAFE        : {summary['safe']}")
     print(f"  SUSPICIOUS  : {summary['suspicious']}")
+    print(f"  INCONCLUSIVE: {summary.get('inconclusive', 0)}")
     print(f"  SKIPPED     : {summary['skipped']}")
     print(f"  ERROR       : {summary['error']}")
     print(f"  Report saved: {report_path}")
