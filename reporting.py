@@ -128,7 +128,6 @@ def reconcile_verdicts(results, config):
             verdict == "SUSPICIOUS"
             and category in ("REST", "GraphQL", "old-api-version")
             and status in (200, 201)
-            and "data/errors" not in note.lower()
         ):
             match = _PROBED_SCOPE_RE.search(name.lower())
             if match:
