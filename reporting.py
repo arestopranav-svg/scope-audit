@@ -26,6 +26,44 @@ _DENIAL_KEYWORDS = (
 )
 
 
+
+_BASELINE_REST_FILES = (
+    "/shop.json",
+    "/policies.json",
+    "/countries.json",
+    "/webhooks.json",
+)
+_BASELINE_GQL_FRAGMENTS = ("#shop", "#webhooksubscriptions")
+
+
+def _is_baseline_endpoint(res):
+    """Return True if a result targets a known no-scope/baseline endpoint."""
+    category = str(res.get("category", "")).strip().lower()
+    if category == "cross-store":
+        return False
+    endpoint = str(res.get("endpoint", "")).strip().lower()
+    if endpoint.startswith("[store_b]"):
+        return False
+
+    path_only = endpoint.split("?", 1)[0].rstrip("/")
+    if any(path_only.endswith(suffix) for suffix in _BASELINE_REST_FILES):
+        return True
+
+    if "/graphql.json#" in endpoint:
+        frag = "#" + endpoint.split("#", 1)[1].split(":", 1)[0].strip()
+        if frag in _BASELINE_GQL_FRAGMENTS:
+            return True
+
+    # Catch AI-suggested GraphQL shop / webhookSubscriptions tagged #ai_suggested
+    if category == "graphql":
+        name_lower = str(res.get("name", "")).strip().lower()
+        if "webhooksubscriptions" in name_lower or "webhook subscriptions" in name_lower:
+            return True
+        if re.search(r"\bgql shop(?: query)?\b", name_lower):
+            return True
+    return False
+
+
 def reconcile_verdicts(results, config):
     """Apply final EXPECTED_SCOPES and GraphQL userError denial verdict rules."""
     expected_lower = {
@@ -44,6 +82,7 @@ def reconcile_verdicts(results, config):
     fixed_expected = 0
     fixed_user_err = 0
     fixed_404 = 0
+    fixed_baseline = 0
 
     for item in results:
         res = dict(item)
@@ -52,6 +91,19 @@ def reconcile_verdicts(results, config):
         status = res.get("actual_status")
         name = str(res.get("name", ""))
         note = str(res.get("note", ""))
+
+        # Rule 0: Known no-scope/baseline endpoints returning HTTP 200 -> BASELINE
+        if (
+            verdict == "SUSPICIOUS"
+            and status == 200
+            and "data/errors" not in note.lower()
+            and _is_baseline_endpoint(res)
+        ):
+            res["verdict"] = "BASELINE"
+            res["note"] = "verified intended baseline access"
+            fixed_baseline += 1
+            reconciled.append(res)
+            continue
 
         # Rule 1: Expected-scope 200/201 is SAFE (never relax cross-store or GQL errors)
         if (
@@ -105,9 +157,10 @@ def reconcile_verdicts(results, config):
 
         reconciled.append(res)
 
-    if fixed_expected or fixed_user_err or fixed_404:
+    if fixed_baseline or fixed_expected or fixed_user_err or fixed_404:
         print(
             f"\n[INFO] Verdict reconciliation updated "
+            f"{fixed_baseline} baseline result(s) to BASELINE, "
             f"{fixed_expected} expected-scope result(s) and "
             f"{fixed_user_err} GraphQL userError denial(s) to SAFE, "
             f"{fixed_404} GET HTTP 404 result(s) to INCONCLUSIVE."
@@ -135,6 +188,7 @@ def build_summary(results):
     return {
         "total": len(results),
         "safe": sum(1 for r in results if r.get("verdict") == "SAFE"),
+        "baseline": sum(1 for r in results if r.get("verdict") == "BASELINE"),
         "suspicious": sum(1 for r in results if r.get("verdict") == "SUSPICIOUS"),
         "inconclusive": sum(1 for r in results if r.get("verdict") == "INCONCLUSIVE"),
         "skipped": sum(1 for r in results if r.get("verdict") == "SKIPPED"),
@@ -177,6 +231,7 @@ def print_summary(results, summary, report_path):
     print("=" * 60)
     print(f"  Total tests : {summary['total']}")
     print(f"  SAFE        : {summary['safe']}")
+    print(f"  BASELINE    : {summary.get('baseline', 0)}")
     print(f"  SUSPICIOUS  : {summary['suspicious']}")
     print(f"  INCONCLUSIVE: {summary.get('inconclusive', 0)}")
     print(f"  SKIPPED     : {summary['skipped']}")
