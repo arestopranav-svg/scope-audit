@@ -65,3 +65,36 @@ Flow: PLANNER (Gemini) -> HUMAN APPROVAL -> CHECKER (Groq) -> RUNNER (v1 engine)
 - Results are tagged ai_suggested=true in the JSON report
 
 Run: python3 v2_main.py
+
+## v3 — General Web Security Audit
+
+v3 extends `scope-audit` beyond Shopify to general authorized web targets, using the same read-only, gated safety model as v1 and v2 (Python standard library only, `0.5s` delay between requests, `10s` timeout per request).
+
+### Checks Implemented (8 Read-Only Checks)
+
+- `https_redirect` — Checks whether plain HTTP redirects properly to HTTPS without following redirects.
+- `security_headers` — Checks whether key HTTPS security headers are present (HSTS, content-type options, frame protection, referrer policy, and CSP) by header name only.
+- `cookie_flags` — Inspects cookie names and security flags (`Secure`, `HttpOnly`, `SameSite`) without ever storing or printing cookie values.
+- `tls_certificate` — Checks negotiated TLS version, days remaining until certificate expiry, and whether the certificate hostname matches the target.
+- `cors_policy` — Checks whether cross-origin requests from a test origin are dangerously reflected or wildcarded alongside credentials allowed.
+- `server_disclosure` — Checks whether server banner headers expose specific software version numbers.
+- `exposed_files` — Sends read-only checks to five common sensitive paths (`/.env`, `/.git/config`, `/backup.zip`, `/config.php.bak`, `/.DS_Store`) and reports status and content type only without reading response bodies or following redirects.
+- `security_txt` — Checks only whether `/.well-known/security.txt` is present or absent without reading or printing its contents.
+
+### Authorization Gate
+
+Every single v3 check calls a central `is_authorized()` function in `auth_gate.py` before making any network request. A target must be **both** listed in `TARGETS_ALLOWLIST` in `.env` **and** have its own matching `AUTHORIZED_<domain>=yes` flag set in `.env`. If either is missing, no check runs against the target — there are no exceptions and no bypass or override flags.
+
+### How to Add a Target
+
+Append your authorized domain and matching approval flag (uppercase, dots and hyphens replaced with underscores) to `.env` (already ignored by `.gitignore`):
+
+```bash
+TARGETS_ALLOWLIST=yourtestdomain.example
+AUTHORIZED_YOURTESTDOMAIN_EXAMPLE=yes
+
+Run: python web_audit.py yourtestdomain.example
+
+Results save in reports folder as JSON with only name, status, and evidence.
+
+Warning: Only run this tool against domains you own or are explicitly authorized in writing to test.
