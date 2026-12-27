@@ -71,7 +71,8 @@ The user tests ONLY their own authorized Shopify store.
 Respond ONLY with a valid JSON array (no prose, no markdown fences, no commentary).
 Propose 3 to 5 NEW non-destructive Shopify Admin API scope-enforcement tests. Do NOT propose any test whose name or target/endpoint is already in the already_tested list — propose ONLY new endpoints/resources not yet tested.
 Rules for every proposed test:
-- Target ONLY relative Shopify Admin API paths (e.g. "/admin/api/2026-07/locations.json?limit=1") or GraphQL queries/mutations against "/admin/api/2026-07/graphql.json".
+- For REST tests, set "target" to a relative Shopify Admin API path (e.g. "/admin/api/2026-07/locations.json?limit=1").
+- For GraphQL tests, set "target" to the FULL read-only GraphQL query document (e.g. "query { inventoryItems(first: 1) { edges { node { id } } } }"). NEVER put just "/admin/api/<ver>/graphql.json" in "target".
 - NEVER include any external/foreign domain, store domain, access token, API key, secret, or credential.
 - NEVER instruct printing or logging tokens/secrets.
 - Prefer read-only checks. If a test creates a resource, set "creates_resource": true and specify exact harmless test data and immediate cleanup in "cleanup_needed".
@@ -80,7 +81,7 @@ Each object in the JSON array MUST contain exactly these fields:
   "name": "Short test name including probed scope in parentheses e.g. Locations GET (read_locations)",
   "category": "REST | GraphQL | metafields | old-api-version",
   "http_method": "GET | POST",
-  "target": "Relative REST path starting with /admin/ OR GraphQL query/mutation string",
+  "target": "Relative REST path starting with /admin/ OR full read-only GraphQL query e.g. query { inventoryItems(first: 1) { edges { node { id } } } }",
   "rationale": "One-sentence reason why this complements the existing report",
   "creates_resource": false,
   "cleanup_needed": "None (read-only)"
@@ -287,6 +288,24 @@ def _strip_markdown_fences(text):
         if len(lines) >= 2 and lines[-1].strip() == "```":
             return "\n".join(lines[1:-1]).strip()
     return cleaned
+
+
+
+def _is_valid_gql_query_doc(target):
+    """Return True only if target is a full read-only GraphQL query document."""
+    raw = str(target or "").strip()
+    if not raw or raw.lower().startswith("/admin/"):
+        return False
+    lines = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    cleaned = "\n".join(lines).strip()
+    if not cleaned or "{" not in cleaned or "}" not in cleaned:
+        return False
+    if cleaned.count("{") != cleaned.count("}"):
+        return False
+    if cleaned.startswith("{"):
+        return True
+    first = re.match(r"^([a-zA-Z]+)", cleaned)
+    return bool(first and first.group(1).lower() == "query")
 
 
 def parse_proposed_tests(raw_text):
