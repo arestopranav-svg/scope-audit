@@ -4,6 +4,7 @@
 import argparse
 
 import checks.http_basics  # noqa: F401  (registers http_basics plugins)
+import checks.http_advanced  # noqa: F401  (registers http_advanced plugins)
 from auth_gate import is_authorized
 from checks.registry import PLUGINS
 

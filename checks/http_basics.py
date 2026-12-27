@@ -333,6 +333,15 @@ def check_security_headers(target: str):
     return _make_result("security_headers", "INCONCLUSIVE", evidence)
 
 
+_SESSION_COOKIE_TERMS = ("session", "sess", "auth", "token", "jwt", "sid", "login")
+
+
+def _is_session_like_cookie(name):
+    """Return True if cookie name looks session/auth/token-related."""
+    lower = str(name or "").strip().lower()
+    return any(term in lower for term in _SESSION_COOKIE_TERMS)
+
+
 @register("cookie_flags")
 def check_cookie_flags(target: str):
     """Reuse HTTPS GET response to inspect Set-Cookie names and flags only."""
@@ -356,30 +365,38 @@ def check_cookie_flags(target: str):
         )
 
     parts = []
-    any_missing_critical = False
-    any_missing_samesite = False
+    suspicious = False
+    non_session_no_httponly = False
 
     for c in cookies:
         flags = []
+        notes = []
         if c["secure"]:
             flags.append("Secure")
+        else:
+            suspicious = True
+            notes.append("missing Secure")
+
         if c["httponly"]:
             flags.append("HttpOnly")
+        elif _is_session_like_cookie(c["cookie_name"]):
+            suspicious = True
+            notes.append("missing HttpOnly on session/auth cookie")
+        else:
+            non_session_no_httponly = True
+            notes.append("non-session cookie, HttpOnly not required")
+
         if c["samesite"]:
             flags.append("SameSite")
 
-        if not c["secure"] or not c["httponly"]:
-            any_missing_critical = True
-        if not c["samesite"]:
-            any_missing_samesite = True
-
         flag_str = ",".join(flags) if flags else "none"
-        parts.append(f"{c['cookie_name']}[{flag_str}]")
+        note_str = f" ({'; '.join(notes)})" if notes else ""
+        parts.append(f"{c['cookie_name']}[{flag_str}]{note_str}")
 
     evidence = f"Cookies ({len(cookies)}): " + "; ".join(parts)
 
-    if any_missing_critical:
+    if suspicious:
         return _make_result("cookie_flags", "SUSPICIOUS", evidence)
-    if any_missing_samesite:
-        return _make_result("cookie_flags", "INCONCLUSIVE", evidence)
+    if non_session_no_httponly:
+        return _make_result("cookie_flags", "BASELINE", evidence)
     return _make_result("cookie_flags", "BASELINE", evidence)
