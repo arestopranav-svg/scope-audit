@@ -9,12 +9,14 @@ to v4 Step 4.
 from datetime import datetime
 import json
 import os
+import subprocess
+import sys
 import time
 import urllib.parse
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from auth_gate import _domain_to_auth_env_key, _normalize_target, is_authorized
-from v4.orchestrator import GENERIC_WEB, SHOPIFY_STORE
+from v4.orchestrator import GENERIC_WEB, SHOPIFY_STORE, has_matching_shopify_credentials
 
 REPORTS_DIR = "reports"
 REQUEST_DELAY_SECONDS = 0.5
@@ -67,6 +69,7 @@ def save_v4_report(
     approved_modules: List[str],
     results: List[Dict[str, str]],
     outcome_note: str,
+    shopify_pipeline: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Save one non-secret JSON report under reports/ (matches v3 naming style)."""
     os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -92,6 +95,8 @@ def save_v4_report(
         "outcome_note": str(outcome_note),
         "results": minimal_results,
     }
+    if shopify_pipeline is not None:
+        payload["shopify_pipeline"] = shopify_pipeline
 
     with open(filepath, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
@@ -102,11 +107,140 @@ def save_v4_report(
     return filepath
 
 
+def _prompt_v2_approval() -> bool:
+    """Second, distinct human approval gate specifically for running v2_main.py."""
+    print("\naudit.py completed with exit code 0.")
+    while True:
+        try:
+            raw = input("Run v2_main.py next? [approve/y or reject/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[INFO] Input interrupted — rejecting v2_main.py execution.")
+            return False
+        if raw in ("approve", "y"):
+            return True
+        if raw in ("reject", "n"):
+            return False
+        print("[WARN] Please type 'approve' (y) or 'reject' (n).")
+
+
+def execute_shopify_pipeline(
+    target_url: str,
+    target_type: str,
+    decision_result: Dict[str, str],
+    approved_names: List[str],
+    env_path: str = ".env",
+) -> Dict[str, Any]:
+    """Re-verify all conditions, run audit.py, then conditionally v2_main.py."""
+    decision = str(decision_result.get("decision", "")).strip()
+    results: List[Dict[str, str]] = []
+
+    def _finish(pipeline_info: Dict[str, Any], executed_count: int = 0) -> Dict[str, Any]:
+        note = pipeline_info["outcome"]
+        report_path = save_v4_report(
+            target_url,
+            target_type,
+            decision_result,
+            approved_names,
+            results,
+            note,
+            shopify_pipeline=pipeline_info,
+        )
+        print(f"Report saved: {report_path}")
+        return {
+            "executed": executed_count,
+            "outcome_note": note,
+            "report_path": report_path,
+            "results": results,
+            "shopify_pipeline": pipeline_info,
+        }
+
+    # Independent re-verification of all 4 prerequisites before any subprocess
+    if decision != "eligible for automated engine":
+        msg = "Shopify execution blocked: Step 1 decision is not 'eligible for automated engine'."
+        print(f"[REFUSED] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    if target_type != SHOPIFY_STORE:
+        msg = "Shopify execution blocked: target type is not SHOPIFY_STORE."
+        print(f"[REFUSED] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    if "v1/v2 Shopify pipeline" not in approved_names:
+        msg = "Shopify execution blocked: 'v1/v2 Shopify pipeline' was not approved."
+        print(f"[REFUSED] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    if not has_matching_shopify_credentials(target_url, env_path=env_path):
+        msg = "Shopify execution blocked: matching Shopify credentials not present in .env."
+        print(f"[REFUSED] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    if not os.path.isfile("audit.py"):
+        msg = "Shopify execution aborted: audit.py not found in current directory."
+        print(f"[ERROR] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    # Launch audit.py with inherited stdio (no capture/redirect, no args)
+    print("[INFO] Launching audit.py subprocess...")
+    try:
+        audit_proc = subprocess.run([sys.executable, "audit.py"], check=False)
+        audit_code = audit_proc.returncode
+    except Exception as exc:
+        msg = f"Failed to launch audit.py subprocess: {type(exc).__name__}"
+        print(f"[ERROR] {msg}")
+        return _finish({"audit_exit_code": None, "v2_run": False, "v2_exit_code": None, "outcome": msg})
+
+    if audit_code != 0:
+        msg = f"audit.py failed with exit code {audit_code}; v2_main.py skipped."
+        print(f"[ERROR] {msg}")
+        return _finish(
+            {"audit_exit_code": audit_code, "v2_run": False, "v2_exit_code": None, "outcome": msg},
+            executed_count=1,
+        )
+
+    # Second, distinct approval gate before running v2_main.py
+    if not _prompt_v2_approval():
+        msg = "audit.py exited 0; user rejected running v2_main.py."
+        print(f"[INFO] {msg}")
+        return _finish(
+            {"audit_exit_code": 0, "v2_run": False, "v2_exit_code": None, "outcome": msg},
+            executed_count=1,
+        )
+
+    if not os.path.isfile("v2_main.py"):
+        msg = "audit.py exited 0; v2_main.py not found in current directory."
+        print(f"[ERROR] {msg}")
+        return _finish(
+            {"audit_exit_code": 0, "v2_run": False, "v2_exit_code": None, "outcome": msg},
+            executed_count=1,
+        )
+
+    print("[INFO] Launching v2_main.py subprocess...")
+    try:
+        v2_proc = subprocess.run([sys.executable, "v2_main.py"], check=False)
+        v2_code = v2_proc.returncode
+    except Exception as exc:
+        msg = f"audit.py exited 0; failed to launch v2_main.py subprocess: {type(exc).__name__}"
+        print(f"[ERROR] {msg}")
+        return _finish(
+            {"audit_exit_code": 0, "v2_run": False, "v2_exit_code": None, "outcome": msg},
+            executed_count=1,
+        )
+
+    msg = f"audit.py exited 0; v2_main.py exited {v2_code}."
+    print(f"[INFO] {msg}")
+    return _finish(
+        {"audit_exit_code": 0, "v2_run": True, "v2_exit_code": v2_code, "outcome": msg},
+        executed_count=2,
+    )
+
+
 def execute_plan(
     target_url: str,
     target_type: str,
     decision_result: Dict[str, str],
     approved_plan: List[Dict[str, str]],
+    env_path: str = ".env",
 ) -> Dict[str, Any]:
     """Carry out strict v4 Step 3 conditional execution rules and save JSON report."""
     decision = str(decision_result.get("decision", "")).strip()
@@ -140,20 +274,15 @@ def execute_plan(
         print(f"Report saved: {report_path}")
         return {"executed": 0, "outcome_note": note, "report_path": report_path, "results": results}
 
-    # Rule 3: Shopify pipeline deferred to v4 Step 4
+    # Rule 3: Shopify pipeline execution (v4 Step 4)
     if target_type == SHOPIFY_STORE or "v1/v2 Shopify pipeline" in approved_names:
-        msg = "Shopify pipeline execution is implemented in v4 Step 4, not here. Skipping execution."
-        print(f"[DEFERRED] {msg}")
-        report_path = save_v4_report(
-            target_url,
-            target_type,
-            decision_result,
-            approved_names,
-            results,
-            msg,
+        return execute_shopify_pipeline(
+            target_url=target_url,
+            target_type=target_type,
+            decision_result=decision_result,
+            approved_names=approved_names,
+            env_path=env_path,
         )
-        print(f"Report saved: {report_path}")
-        return {"executed": 0, "outcome_note": msg, "report_path": report_path, "results": results}
 
     # Rule 4: Generic web -> must pass existing v3 auth_gate.is_authorized() FIRST
     if target_type == GENERIC_WEB:

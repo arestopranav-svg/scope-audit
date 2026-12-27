@@ -3,7 +3,7 @@
 
 Reuses v4 Step 1 (models, classifier), v4 Step 2 (orchestrator), and v4 Step 3
 (executor). Skips the Step 2 approval loop when Step 1 is REJECT or manual-only.
-Shopify pipeline execution is deferred to v4 Step 4.
+Shopify pipeline execution (audit.py -> staged approval -> v2_main.py) runs via v4 Step 4.
 """
 
 import argparse
@@ -119,6 +119,8 @@ def main():
             approved_plan = []
         else:
             approved_plan = run_module_approval_loop(plan)
+            if any(entry.get("module") == "v1/v2 Shopify pipeline" for entry in approved_plan):
+                print("[INFO] Shopify pipeline execution is implemented in v4 Step 4 and will proceed next.")
 
     # Step 3: Conditional execution & JSON report
     outcome = execute_plan(
@@ -126,6 +128,7 @@ def main():
         target_type=target_type,
         decision_result=decision_result,
         approved_plan=approved_plan,
+        env_path=args.env_file,
     )
 
     print("\n=== FINAL OUTCOME ===")
