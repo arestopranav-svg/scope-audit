@@ -2,8 +2,8 @@
 """v3 general web-audit CLI entry point (separate from v1 audit.py and v2_main.py)."""
 
 import argparse
-import sys
 
+import checks.http_basics  # noqa: F401  (registers http_basics plugins)
 from auth_gate import is_authorized
 from checks.registry import PLUGINS
 
@@ -39,7 +39,24 @@ def main():
         print("target authorized, no checks registered yet")
         return
 
-    print(f"[OK] Target authorized ({len(PLUGINS)} plugin(s) registered).")
+    for plugin_name, check_fn in PLUGINS.items():
+        try:
+            result = check_fn(target)
+        except Exception as exc:
+            result = {
+                "name": plugin_name,
+                "status": "INCONCLUSIVE",
+                "evidence": f"{type(exc).__name__}: {exc}",
+            }
+
+        status = str(result.get("status", "INCONCLUSIVE")).upper()
+        name = str(result.get("name", plugin_name))
+        evidence = str(result.get("evidence", ""))
+
+        if status == "SUSPICIOUS":
+            print(f"!!! SUSPICIOUS !!! [{status}] {name}: {evidence}")
+        else:
+            print(f"[{status}] {name}: {evidence}")
 
 
 if __name__ == "__main__":
