@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""v3 general web-audit CLI entry point (separate from v1 audit.py and v2_main.py)."""
+
+import argparse
+import sys
+
+from auth_gate import is_authorized
+from checks.registry import PLUGINS
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Authorized web-audit CLI (v3 modular plugin framework)."
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="Target domain to audit (must be allowlisted and AUTHORIZED=yes in .env).",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    target = args.target
+    if not target:
+        try:
+            target = input("Enter target domain: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[INFO] Input cancelled.")
+            return
+
+    allowed, reason = is_authorized(target)
+    if not allowed:
+        print(f"[REFUSED] {reason}")
+        return
+
+    if not PLUGINS:
+        print("target authorized, no checks registered yet")
+        return
+
+    print(f"[OK] Target authorized ({len(PLUGINS)} plugin(s) registered).")
+
+
+if __name__ == "__main__":
+    main()
